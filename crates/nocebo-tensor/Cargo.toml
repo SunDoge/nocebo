@@ -1,0 +1,12 @@
+[package]
+name = "nocebo-tensor"
+edition.workspace = true
+license.workspace = true
+version.workspace = true
+
+[features]
+wgpu = ["dep:wgpu"]
+
+[dependencies]
+snafu.workspace = true
+wgpu = { workspace = true, optional = true }

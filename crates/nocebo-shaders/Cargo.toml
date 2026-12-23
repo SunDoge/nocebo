@@ -1,0 +1,10 @@
+[package]
+name = "nocebo-shaders"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+
+[dev-dependencies]
+naga = {version="31", features=["wgsl-in"]}

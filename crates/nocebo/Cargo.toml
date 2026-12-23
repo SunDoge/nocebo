@@ -1,0 +1,23 @@
+[package]
+name = "nocebo"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+wgpu.workspace = true
+nocebo-ir.workspace = true
+nocebo-runtime.workspace = true
+nocebo-tensor = { workspace = true, features = ["wgpu"] }
+nocebo-color.workspace = true
+nocebo-grain.workspace = true
+nocebo-filters.workspace = true
+nocebo-shaders.workspace = true
+bytemuck.workspace = true
+snafu.workspace = true
+
+[dev-dependencies]
+pollster.workspace = true
+
+[target.'cfg(target_os = "linux")'.dev-dependencies]
+libloading = "0.8"

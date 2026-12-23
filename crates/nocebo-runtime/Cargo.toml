@@ -1,0 +1,8 @@
+[package]
+name = "nocebo-runtime"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+nocebo-ir.workspace = true

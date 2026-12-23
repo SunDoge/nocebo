@@ -1,0 +1,10 @@
+[package]
+name = "nocebo-ir"
+edition.workspace = true
+license.workspace = true
+version.workspace = true
+
+[dependencies]
+pliron.workspace = true
+nocebo-tensor.workspace = true
+snafu.workspace = true

@@ -1,0 +1,12 @@
+[package]
+name = "nocebo-cli"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+nocebo.workspace = true
+pollster.workspace = true
+image = { version = "0.25", default-features = false, features = ["png","jpeg"] }
+usage-rs = "7.7.0"
+snafu.workspace = true
