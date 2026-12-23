@@ -1,100 +1,11 @@
-//! Demux and software decode on one worker. No FFmpeg objects cross into wgpu.
+//! Demux and decode on one worker. Direct surfaces stay alive through GPU completion.
 use crate::{Error, Hardware, Result, audio::Block};
-use ff::{
-    color,
-    format::Pixel,
-    frame::Video,
-    media::Type,
-    software::{resampling, scaling},
-};
+use ff::{frame::Video, media::Type, software::resampling};
 use ffmpeg_next as ff;
-use nocebo::{Format, Plane, Settings, color::*};
+use nocebo_ffmpeg::Converter;
 use std::sync::mpsc::SyncSender;
 
-#[derive(Clone, Copy, PartialEq)]
-pub struct Description {
-    pub size: [u32; 2],
-    pub aspect: [u32; 2],
-    pub format: Format,
-    range: Range,
-    matrix: Matrix,
-    chroma: ChromaLocation,
-    primaries: Primaries,
-    transfer: Transfer,
-}
-impl Description {
-    pub(super) fn new(frame: &Video, format: Format) -> Self {
-        let sar = frame.aspect_ratio();
-        let aspect = if sar.0 > 0 && sar.1 > 0 {
-            [sar.0 as u32, sar.1 as u32]
-        } else {
-            [1, 1]
-        };
-        let matrix = match frame.color_space() {
-            color::Space::BT2020NCL | color::Space::BT2020CL => Matrix::Bt2020,
-            color::Space::BT470BG | color::Space::SMPTE170M => Matrix::Bt601,
-            color::Space::Unspecified if frame.height() <= 576 => Matrix::Bt601,
-            _ => Matrix::Bt709,
-        };
-        let primaries = match frame.color_primaries() {
-            color::Primaries::BT2020 => Primaries::Bt2020,
-            color::Primaries::SMPTE432 => Primaries::DisplayP3,
-            color::Primaries::Unspecified if matrix == Matrix::Bt2020 => Primaries::Bt2020,
-            _ => Primaries::Bt709,
-        };
-        let transfer = match frame.color_transfer_characteristic() {
-            color::TransferCharacteristic::SMPTE2084 => Transfer::Pq,
-            color::TransferCharacteristic::ARIB_STD_B67 => Transfer::Hlg,
-            color::TransferCharacteristic::IEC61966_2_1 => Transfer::Srgb,
-            color::TransferCharacteristic::Linear => Transfer::Linear,
-            _ if matches!(format, Format::Rgba8 | Format::Bgra8) => Transfer::Srgb,
-            _ => Transfer::Bt1886,
-        };
-        let range = if frame.color_range() == color::Range::JPEG
-            || matches!(
-                frame.format(),
-                Pixel::YUVJ420P | Pixel::YUVJ422P | Pixel::YUVJ444P
-            ) {
-            Range::Full
-        } else {
-            Range::Limited
-        };
-        let chroma = match frame.chroma_location() {
-            ff::chroma::Location::Left => ChromaLocation::Left,
-            ff::chroma::Location::TopLeft => ChromaLocation::TopLeft,
-            _ => ChromaLocation::Center,
-        };
-        Self {
-            size: [frame.width(), frame.height()],
-            aspect,
-            format,
-            range,
-            matrix,
-            chroma,
-            primaries,
-            transfer,
-        }
-    }
-    pub fn settings(self) -> Settings {
-        let hdr = matches!(self.transfer, Transfer::Pq | Transfer::Hlg);
-        Settings {
-            format: self.format,
-            yuv: Yuv {
-                range: self.range,
-                matrix: self.matrix,
-                location: self.chroma,
-            },
-            source: ColorSpace {
-                primaries: self.primaries,
-                transfer: self.transfer,
-                peak: if hdr { 1000. } else { REFERENCE_WHITE },
-            },
-            tone_map: if hdr { ToneMap::Bt2390 } else { ToneMap::Clip },
-            ..Default::default()
-        }
-    }
-}
-
+pub use nocebo_ffmpeg::Description;
 pub enum Pixels {
     Host(Vec<u8>),
     Gpu(std::sync::Arc<Video>),
@@ -102,6 +13,7 @@ pub enum Pixels {
 pub struct Picture {
     pub desc: Description,
     pub pixels: Pixels,
+    pub dovi: Option<Box<nocebo::dovi::Metadata>>,
     pub pts: f64,
     pub duration: f64,
 }
@@ -116,29 +28,13 @@ fn send(tx: &Tx, msg: Media) -> Result<()> {
     tx.send(Ok(msg)).map_err(|_| Error::Closed)
 }
 
-fn native(pixel: Pixel) -> Option<Format> {
-    Some(match pixel {
-        Pixel::YUV420P | Pixel::YUVJ420P => Format::I420,
-        Pixel::YUV422P | Pixel::YUVJ422P => Format::I422,
-        Pixel::YUV444P | Pixel::YUVJ444P => Format::I444,
-        Pixel::YUV420P10LE => Format::I010,
-        Pixel::YUV422P10LE => Format::I210,
-        Pixel::YUV444P10LE => Format::I410,
-        Pixel::P010LE => Format::P010,
-        Pixel::NV12 => Format::Nv12,
-        Pixel::RGBA => Format::Rgba8,
-        Pixel::BGRA => Format::Bgra8,
-        _ => return None,
-    })
-}
-
 struct VideoTrack {
     hardware: Option<Hardware>,
     decoder: ff::decoder::Video,
     time_base: f64,
     period: f64,
     next: f64,
-    scaler: Option<scaling::Context>,
+    converter: Converter,
 }
 fn drained(e: ff::Error) -> bool {
     e == ff::Error::Eof
@@ -163,12 +59,14 @@ impl VideoTrack {
             let duration = frame.packet().duration as f64 * self.time_base;
             let duration = if duration > 0. { duration } else { self.period };
             self.next = pts + duration;
+            let dovi = nocebo_ffmpeg::metadata::dolby_vision(&frame)?.map(Box::new);
             if self.hardware.is_some_and(Hardware::direct) {
                 let format = crate::interop::format(&frame)?;
                 let desc = Description::new(&frame, format);
                 send(
                     tx,
                     Media::Picture(Picture {
+                        dovi,
                         desc,
                         pixels: Pixels::Gpu(std::sync::Arc::new(frame)),
                         pts,
@@ -180,42 +78,11 @@ impl VideoTrack {
             let metadata = frame;
             let downloaded = self.hardware.map(|hw| hw.download(&metadata)).transpose()?;
             let frame = downloaded.as_ref().unwrap_or(&metadata);
-            let mut converted = Video::empty();
-            // Negative FFmpeg linesizes cannot be represented by Video::data.
-            let native_format = native(frame.format())
-                .filter(|_| (0..frame.planes()).all(|i| frame.stride(i) <= i32::MAX as usize));
-            let (format, data) = if let Some(fmt) = native_format {
-                (fmt, frame)
-            } else {
-                let (w, h) = (frame.width(), frame.height());
-                if self.scaler.as_ref().is_none_or(|s| {
-                    (s.input().format, s.input().width, s.input().height) != (frame.format(), w, h)
-                }) {
-                    self.scaler = Some(scaling::Context::get(
-                        frame.format(),
-                        w,
-                        h,
-                        Pixel::RGBA,
-                        w,
-                        h,
-                        scaling::Flags::BILINEAR,
-                    )?);
-                }
-                self.scaler.as_mut().unwrap().run(frame, &mut converted)?;
-                (Format::Rgba8, &converted)
-            };
-            let desc = Description::new(&metadata, format);
-            let planes: Vec<_> = (0..data.planes())
-                .map(|i| Plane {
-                    bytes: data.data(i),
-                    stride: data.stride(i),
-                    bottom_up: false,
-                })
-                .collect();
-            let pixels = format.pack(desc.size, &planes)?;
+            let (desc, pixels) = self.converter.pack(frame, &metadata)?;
             send(
                 tx,
                 Media::Picture(Picture {
+                    dovi,
                     desc,
                     pixels: Pixels::Host(pixels),
                     pts,
@@ -324,28 +191,11 @@ pub fn run(
         .ok_or(ff::Error::StreamNotFound)?;
     let index = stream.index();
     let fps = f64::from(stream.avg_frame_rate());
-    let mut codec = decoder(&stream)?;
-    if let Some(hw) = hardware {
+    let codec = decoder(&stream)?;
+    let video_decoder = if let Some(hw) = hardware {
         eprintln!("Required decoder device: {hw:?}");
-        codec.set_threading(ff::codec::threading::Config::count(1));
-        if hw.direct() {
-            // Include frames held in the channel, presentation queue and GPU.
-            unsafe {
-                (*codec.as_mut_ptr()).extra_hw_frames = 20;
-            }
-        }
-        if matches!(hw, Hardware::Vulkan) {
-            crate::interop::configure(&mut codec, device.ok_or(Error::Unsupported)?)?;
-        } else {
-            hw.configure(&mut codec)?;
-        }
-    }
-    // avcodec_find_decoder(AV1) often chooses libdav1d, which bypasses
-    // get_format and returns CPU frames. FFmpeg's native AV1 decoder exposes
-    // the Vulkan, CUDA and VA-API hwaccels.
-    let video_decoder = if hardware.is_some() && codec.id() == ff::codec::Id::AV1 {
-        let native = ff::decoder::find_by_name("av1").ok_or(ff::Error::DecoderNotFound)?;
-        codec.open_as(native)?.video()?
+        // Reserve surfaces for the delivery channel, presentation queue and GPU.
+        nocebo_ffmpeg::open_decoder(codec, hw, device, 20)?
     } else {
         codec.video()?
     };
@@ -359,7 +209,7 @@ pub fn run(
             1. / 30.
         },
         next: 0.,
-        scaler: None,
+        converter: Converter::default(),
     };
     let mut audio = if let Some((rate, s)) = rate.zip(file.streams().best(Type::Audio)) {
         Some(AudioTrack {
@@ -403,6 +253,9 @@ pub fn run(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use ff::{color, format::Pixel};
+    use nocebo::{Format, color::*};
+    use nocebo_ffmpeg::native;
 
     #[test]
     fn pq_frame_selects_ten_bit_hdr_path() {

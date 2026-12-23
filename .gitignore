@@ -2,3 +2,4 @@
 /experiments/pliron/target/
 /experiments/playback/target/
 /examples/ffmpeg/target/
+/crates/nocebo-ffmpeg/target

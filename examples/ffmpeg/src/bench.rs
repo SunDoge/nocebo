@@ -103,7 +103,7 @@ pub fn run(
             let screen = PlaybackTarget::new(size, OUTPUT);
             plan = Some((
                 p.desc,
-                anime::Video::new(&gpu, p.desc, screen, model)?,
+                anime::Video::new(&gpu, p.desc, screen, model, p.dovi.as_deref())?,
                 target(&gpu, size),
             ));
         }
@@ -193,6 +193,7 @@ mod tests {
                 desc,
                 PlaybackTarget::new([254, 146], OUTPUT),
                 Some(&model),
+                None,
             )
             .unwrap();
             let mut previous = None;
@@ -207,6 +208,7 @@ mod tests {
                     })
                     .collect();
                 let picture = Picture {
+                    dovi: None,
                     desc,
                     pixels: decode::Pixels::Host(pattern),
                     pts: 0.,
@@ -306,6 +308,7 @@ mod tests {
                         p.desc,
                         PlaybackTarget::new(SIZE, OUTPUT),
                         Some(&model),
+                        p.dovi.as_deref(),
                     )
                     .unwrap()
                 });
@@ -356,6 +359,96 @@ mod tests {
         assert_eq!(offline.len(), stream.len());
         for (i, (a, b)) in offline.iter().zip(stream).enumerate() {
             assert!(a == &b, "frame {i} differs");
+        }
+    }
+    #[test]
+    #[ignore = "set NOCEBO_TEST_FILE and NOCEBO_TEST_DIRECT=vulkan or dmabuf"]
+    fn compare_decoder_fields() {
+        use decode::Pixels;
+        use nocebo::{Deinterlace, Field, Geometry, Neighbor};
+        let path = std::env::var("NOCEBO_TEST_FILE").unwrap();
+        let hw = match std::env::var("NOCEBO_TEST_DIRECT").unwrap().as_str() {
+            "vulkan" => Hardware::Vulkan,
+            "dmabuf" => Hardware::DmaBuf,
+            _ => panic!("select a direct backend"),
+        };
+        ff::init().unwrap();
+        let gpu = renderer(Some(hw)).unwrap();
+        let render = |mode| {
+            let mut pictures = Vec::new();
+            frames(&gpu, ff::format::input(&path).unwrap(), mode, |p| {
+                pictures.push(p);
+                Ok(pictures.len() < 3)
+            })
+            .unwrap();
+            let desc = pictures[1].desc;
+            [Field::Top, Field::Bottom].map(|field| {
+                let mut playback = gpu
+                    .playback(
+                        desc.size,
+                        PlaybackTarget::new(SIZE, OUTPUT),
+                        desc.settings(),
+                        Effects {
+                            geometry: Geometry {
+                                field,
+                                deinterlace: Deinterlace::Bwdif,
+                                ..Default::default()
+                            },
+                            ..Default::default()
+                        },
+                    )
+                    .unwrap();
+                let plan = playback.video();
+                match (&pictures[0].pixels, &pictures[2].pixels) {
+                    (Pixels::Host(a), Pixels::Host(b)) => plan.set_neighbors(a, b).unwrap(),
+                    // SAFETY: the frames come from the matching decoder device.
+                    // Only the test thread submits work to this renderer.
+                    (Pixels::Gpu(a), Pixels::Gpu(b)) => unsafe {
+                        interop::set_neighbor(&gpu, plan, Neighbor::Previous, a).unwrap();
+                        interop::set_neighbor(&gpu, plan, Neighbor::Next, b).unwrap();
+                    },
+                    _ => unreachable!(),
+                }
+                submit(&gpu, &mut playback, &pictures[1]).unwrap();
+                playback.snapshot_rgba8().unwrap()
+            })
+        };
+        let reference = render(None);
+        let direct = render(Some(hw));
+        for (i, (a, b)) in reference.iter().zip(&direct).enumerate() {
+            let max = a.iter().zip(b).map(|(x, y)| x.abs_diff(*y)).max().unwrap();
+            eprintln!("field={i} max={max}");
+            assert!(max <= 2);
+        }
+    }
+
+    #[test]
+    fn preview_uses_display_controls() {
+        let gpu = renderer(None).unwrap();
+        let mut v = ff::frame::Video::new(ff::format::Pixel::RGBA, 2, 1);
+        v.data_mut(0)[..8].copy_from_slice(&[255, 0, 0, 255, 0, 0, 255, 255]);
+        let mut converter = nocebo_ffmpeg::Converter::default();
+        assert_eq!(
+            converter
+                .preview_rgba8(&gpu, &v, [2, 1], Default::default())
+                .unwrap(),
+            v.data(0)[..8]
+        );
+        let gray = converter
+            .preview_rgba8(
+                &gpu,
+                &v,
+                [2, 1],
+                nocebo::ColorControls {
+                    saturation: -100,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        for [r, g, b, a] in gray.as_chunks::<4>().0 {
+            assert_eq!(r, g);
+            assert_eq!(g, b);
+            assert_eq!(*a, 255);
         }
     }
 }

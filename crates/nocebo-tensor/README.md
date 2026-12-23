@@ -52,7 +52,7 @@ assert_eq!(other.bytes().unwrap(), &[3, 7, 11]);
 
 `Storage::from_buffer` 接受线性缓冲区。`Storage::from_texture` 可持有纹理。当前 CNN 的纹理视图只接受单层、单采样、单 mip 的 NHWC 图像，形状为 `[1, H, W, 4]`，对应 U8 的 RGBA8Unorm 或 F16 的 RGBA16Float。驱动管理纹理布局，因此不能用线性视图操作切分。
 
-外部纹理可通过 `Storage::external_texture` 附带 RAII 所有者。在原生平台，最后一次使用资源的命令提交后调用 `storage.retain_until_done(queue)`，使队列在完成前持有一份引用。应用须继续提交或轮询设备来推进回调。引用计数只管理生命周期，调用者仍需满足 HAL 导入契约，负责跨队列同步和写入权限。见 [FFmpeg 示例](../../examples/ffmpeg/src/interop.rs)。
+外部纹理可通过 `Storage::external_texture` 附带 RAII 所有者。在原生平台，最后一次使用资源的命令提交后调用 `storage.retain_until_done(queue)`，使队列在完成前持有一份引用。应用须继续提交或轮询设备来推进回调。引用计数只管理生命周期，调用者仍需满足 HAL 导入契约，负责跨队列同步和写入权限。见 [FFmpeg 适配层](../nocebo-ffmpeg/src/interop.rs)。
 
 ## 自定义存储后端
 

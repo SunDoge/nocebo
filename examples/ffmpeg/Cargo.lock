@@ -1228,10 +1228,20 @@ version = "0.1.0"
 dependencies = [
  "ash",
  "bindgen",
- "cpal",
  "ffmpeg-next",
  "nocebo",
  "pkg-config",
+ "snafu",
+]
+
+[[package]]
+name = "nocebo-ffmpeg-example"
+version = "0.1.0"
+dependencies = [
+ "cpal",
+ "ffmpeg-next",
+ "nocebo",
+ "nocebo-ffmpeg",
  "pollster",
  "snafu",
  "usage-rs",

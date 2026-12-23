@@ -1,8 +1,8 @@
-//! Linux Vulkan decoder interop. Only the example knows about AVFrame.
+//! Linux Vulkan Video and VA-API DMA-BUF import. Serialize queue access during import.
 use crate::{Error, Hardware, Result};
 use ash::{ext, khr, vk, vk::Handle};
 use ffmpeg_next::{self as ff, ffi::*, frame::Video};
-use nocebo::{Format, Plan, Renderer, tensor::Storage, wgpu};
+use nocebo::{Format, Neighbor, Plan, Renderer, tensor::Storage, wgpu};
 use std::{ffi::CStr, os::fd::BorrowedFd, sync::Arc};
 use wgpu::hal::{self, api::Vulkan as Vk};
 
@@ -60,6 +60,9 @@ const VIDEO_CODECS: [(&CStr, vk::VideoCodecOperationFlagsKHR, ff::codec::Id); 3]
 ];
 
 pub fn open(adapter: &wgpu::Adapter, mode: Hardware) -> Result<(wgpu::Device, wgpu::Queue)> {
+    if !mode.direct() {
+        return Err(Error::Unsupported);
+    }
     let a = unsafe { adapter.as_hal::<Vk>() }.ok_or_else(|| err("Vulkan adapter required"))?;
     let mut desc = wgpu::DeviceDescriptor::default();
     let mut queues = Vec::new();
@@ -87,6 +90,7 @@ pub fn open(adapter: &wgpu::Adapter, mode: Hardware) -> Result<(wgpu::Device, wg
             khr::external_memory_fd::NAME,
         ]
     };
+    desc.required_features |= adapter.features() & wgpu::Features::PIPELINE_CACHE;
     if !adapter.features().contains(desc.required_features) {
         return Err(err(format!(
             "missing {:?}",
@@ -160,7 +164,10 @@ unsafe extern "C" fn free_owner(ctx: *mut AVHWDeviceContext) {
         drop(Box::from_raw((*ctx).user_opaque.cast::<Owner>()));
     }
 }
-pub fn configure(codec: &mut ff::codec::decoder::Decoder, device: &wgpu::Device) -> Result<()> {
+pub(crate) fn configure(
+    codec: &mut ff::codec::decoder::Decoder,
+    device: &wgpu::Device,
+) -> Result<()> {
     let d = unsafe { device.as_hal::<Vk>() }.ok_or(Error::Unsupported)?;
     let i = d.shared_instance();
     let [compute, decode] = families(i.raw_instance(), d.raw_physical_device())?;
@@ -190,6 +197,9 @@ pub fn configure(codec: &mut ff::codec::decoder::Decoder, device: &wgpu::Device)
     // Allocate an FFmpeg wrapper for the borrowed device. av_hwdevice_ctx_init
     // does not take ownership of user-provided Vulkan handles.
     unsafe {
+        if !(*codec.as_ptr()).hw_device_ctx.is_null() {
+            return Err(err("decoder already has a device"));
+        }
         let reference = av_hwdevice_ctx_alloc(AVHWDeviceType::AV_HWDEVICE_TYPE_VULKAN);
         if reference.is_null() {
             return Err(err("av_hwdevice_ctx_alloc"));
@@ -268,10 +278,58 @@ pub fn format(frame: &Video) -> Result<Format> {
     }
 }
 
-pub fn submit(gpu: &Renderer, plan: &mut Plan, frame: &Arc<Video>, format: Format) -> Result<()> {
+/// Submit a decoder surface using the renderer's device and queue.
+///
+/// # Safety
+/// Use an unmodified FFmpeg hardware frame from this adapter, configured
+/// through `open` and `open_decoder`. Serialize submissions to
+/// this queue until the call returns. Do not mutate or reuse the surface.
+pub unsafe fn submit(gpu: &Renderer, plan: &mut Plan, frame: &Arc<Video>) -> Result<()> {
+    import(gpu, plan, frame, None)
+}
+/// Snapshot a hardware reference for deinterlacing, without host readback.
+///
+/// # Safety
+/// Same ownership and exclusive queue access requirements as [submit].
+pub unsafe fn set_neighbor(
+    gpu: &Renderer,
+    plan: &mut Plan,
+    side: Neighbor,
+    frame: &Arc<Video>,
+) -> Result<()> {
+    import(gpu, plan, frame, Some(side))
+}
+fn import(
+    gpu: &Renderer,
+    plan: &mut Plan,
+    frame: &Arc<Video>,
+    side: Option<Neighbor>,
+) -> Result<()> {
+    let format = format(frame)?;
+    if !plan.belongs_to(gpu) || plan.input_layout() != (format, [frame.width(), frame.height()]) {
+        return Err(err("decoder and plan device, format or extent mismatch"));
+    }
+    let d = unsafe { gpu.device().as_hal::<Vk>() }.ok_or(Error::Unsupported)?;
     match frame.format() {
-        ff::format::Pixel::VULKAN => vulkan(gpu, plan, frame, format),
-        ff::format::Pixel::VAAPI => dmabuf(gpu, plan, frame, format),
+        ff::format::Pixel::VULKAN => {
+            // SAFETY: FFmpeg holds both contexts for the lifetime of this frame.
+            let c = unsafe { &*context(frame)? };
+            let ctx = unsafe { c.device_ctx.as_ref() }.ok_or(Error::Unsupported)?;
+            if ctx.type_ != AVHWDeviceType::AV_HWDEVICE_TYPE_VULKAN
+                || c.hwctx.is_null()
+                || ctx.hwctx.is_null()
+                || unsafe { (*ctx.hwctx.cast::<av::AVVulkanDeviceContext>()).act_dev } as u64
+                    != d.raw_device().handle().as_raw()
+            {
+                return Err(err("Vulkan frame belongs to another device"));
+            }
+            drop(d);
+            vulkan(gpu, plan, frame, format, side)
+        }
+        ff::format::Pixel::VAAPI => {
+            drop(d);
+            dmabuf(gpu, plan, frame, format, side)
+        }
         _ => Err(err("unexpected GPU surface")),
     }
 }
@@ -361,7 +419,13 @@ fn barriers(gpu: &Renderer, list: &[vk::ImageMemoryBarrier]) {
     gpu.queue().submit([encoder.finish()]);
 }
 
-fn vulkan(gpu: &Renderer, plan: &mut Plan, frame: &Arc<Video>, format: Format) -> Result<()> {
+fn vulkan(
+    gpu: &Renderer,
+    plan: &mut Plan,
+    frame: &Arc<Video>,
+    format: Format,
+    side: Option<Neighbor>,
+) -> Result<()> {
     // SAFETY: this decoder was configured with the renderer's own VkDevice.
     // The AVFrame holds the image, its memory and its timeline semaphore.
     unsafe {
@@ -428,7 +492,10 @@ fn vulkan(gpu: &Renderer, plan: &mut Plan, frame: &Arc<Video>, format: Format) -
             )],
         );
         // Return the image to FFmpeg's timeline even on a rejected plan.
-        let result = plan.submit_multiplanar(&texture).map(|_| ());
+        let result = match side {
+            Some(side) => plan.set_texture_neighbor(side, &texture),
+            None => plan.submit_multiplanar(&texture).map(|_| ()),
+        };
         gpu.queue()
             .as_hal::<Vk>()
             .unwrap()
@@ -445,7 +512,13 @@ fn vulkan(gpu: &Renderer, plan: &mut Plan, frame: &Arc<Video>, format: Format) -
     Ok(())
 }
 
-fn dmabuf(gpu: &Renderer, plan: &mut Plan, frame: &Arc<Video>, format: Format) -> Result<()> {
+fn dmabuf(
+    gpu: &Renderer,
+    plan: &mut Plan,
+    frame: &Arc<Video>,
+    format: Format,
+    side: Option<Neighbor>,
+) -> Result<()> {
     let mut drm = Video::empty();
     // READ requests VA surface synchronization before the PRIME export.
     // DIRECT forbids a fallback copy. The mapped frame owns all exported fds.
@@ -459,8 +532,11 @@ fn dmabuf(gpu: &Renderer, plan: &mut Plan, frame: &Arc<Video>, format: Format) -
         if rc < 0 {
             return Err(ff::Error::from(rc).into());
         }
-        let desc = &*(*drm.as_ptr()).data[0].cast::<AVDRMFrameDescriptor>();
-        if desc.nb_layers != 2 {
+        let desc = (*drm.as_ptr()).data[0]
+            .cast::<AVDRMFrameDescriptor>()
+            .as_ref()
+            .ok_or(Error::Unsupported)?;
+        if desc.nb_layers != 2 || !(1..=desc.objects.len() as i32).contains(&desc.nb_objects) {
             return Err(err("expected two DRM layers"));
         }
         let formats = match format {
@@ -486,6 +562,9 @@ fn dmabuf(gpu: &Renderer, plan: &mut Plan, frame: &Arc<Video>, format: Format) -
                 return Err(err("unsupported DRM plane layout"));
             }
             let obj = &desc.objects[p.object_index as usize];
+            if obj.fd < 0 {
+                return Err(err("invalid DMA-BUF fd"));
+            }
             let size = 1 << i;
             let td = descriptor(
                 frame.width().div_ceil(size),
@@ -528,9 +607,11 @@ fn dmabuf(gpu: &Renderer, plan: &mut Plan, frame: &Arc<Video>, format: Format) -
         }
         drop(d);
         barriers(gpu, &acquire);
-        let result = plan
-            .submit_yuv_textures(&[&textures[0], &textures[1]])
-            .map(|_| ());
+        let planes = [&textures[0], &textures[1]];
+        let result = match side {
+            Some(side) => plan.set_yuv_neighbor(side, &planes),
+            None => plan.submit_yuv_textures(&planes).map(|_| ()),
+        };
         barriers(gpu, &release);
         // Do not let the decoder recycle a surface still being sampled.
         let owner = Arc::new((frame.clone(), drm));

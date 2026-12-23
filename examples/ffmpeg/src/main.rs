@@ -3,12 +3,11 @@ mod anime;
 mod audio;
 mod bench;
 mod decode;
-mod hardware;
-mod interop;
 use audio::{Clock, Output};
 use decode::{Description, Media, Picture};
 use ffmpeg_next as ff;
-use hardware::Hardware;
+use nocebo_ffmpeg::{Hardware, interop};
+
 use nocebo::{Effects, Playback, PlaybackTarget, PresentStatus, Renderer, wgpu};
 use snafu::Snafu;
 use std::{
@@ -66,6 +65,8 @@ enum Error {
     #[snafu(transparent)]
     Ffmpeg { source: ff::Error },
     #[snafu(transparent)]
+    AdapterFrame { source: nocebo_ffmpeg::Error },
+    #[snafu(transparent)]
     Render { source: nocebo::Error },
     #[snafu(transparent)]
     Window { source: winit::error::OsError },
@@ -93,12 +94,17 @@ enum Error {
 type Result<T> = std::result::Result<T, Error>;
 
 fn submit(gpu: &Renderer, player: &mut Playback, picture: &Picture) -> Result<()> {
+    if let Some(m) = picture.dovi.as_deref() {
+        player.video().set_dovi(m, None)?;
+    }
     match &picture.pixels {
         decode::Pixels::Host(data) => {
             player.video().submit(data)?;
         }
         decode::Pixels::Gpu(frame) => {
-            interop::submit(gpu, player.video(), frame, picture.desc.format)?
+            // SAFETY: the worker uses this renderer’s decoder device. The
+            // event loop exclusively submits to this queue and keeps the Arc alive.
+            unsafe { interop::submit(gpu, player.video(), frame)? };
         }
     }
     Ok(())
@@ -136,7 +142,10 @@ fn request(
         compatible_surface: surface,
         ..Default::default()
     }))?;
-    let (device, queue) = pollster::block_on(adapter.request_device(&Default::default()))?;
+    let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
+        required_features: adapter.features() & wgpu::Features::PIPELINE_CACHE,
+        ..Default::default()
+    }))?;
     Ok((adapter, device, queue))
 }
 struct Display {
@@ -190,12 +199,19 @@ impl Display {
             }
         }
     }
-    fn prepare(&mut self, desc: Description) -> Result<bool> {
+    fn prepare(&mut self, picture: &Picture) -> Result<bool> {
+        let desc = picture.desc;
         let rebuild = self.plan.as_ref().is_none_or(|(d, _)| *d != desc);
         if rebuild {
             let target =
                 PlaybackTarget::new([self.config.width, self.config.height], self.config.format);
-            let plan = anime::Video::streaming(&self.gpu, desc, target, self.model.as_deref())?;
+            let plan = anime::Video::streaming(
+                &self.gpu,
+                desc,
+                target,
+                self.model.as_deref(),
+                picture.dovi.as_deref(),
+            )?;
             eprintln!(
                 "Video {}x{} {:?} {:?}",
                 desc.size[0],
@@ -212,7 +228,7 @@ impl Display {
         if size.width == 0 || size.height == 0 {
             return Ok(false);
         }
-        let rebuild = self.prepare(picture.desc)?;
+        let rebuild = self.prepare(picture)?;
         let (_, player) = self.plan.as_mut().unwrap();
         if changed || rebuild {
             player.display(&self.gpu, id, picture)?;
@@ -267,7 +283,7 @@ impl Player {
             return Ok(false);
         };
         if clock.is_none() {
-            display.prepare(first.desc)?;
+            display.prepare(first)?;
         }
         let Some((desc, video)) = display.plan.as_mut() else {
             return Ok(false);

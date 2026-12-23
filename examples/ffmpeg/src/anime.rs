@@ -87,22 +87,25 @@ impl Video {
         desc: Description,
         target: PlaybackTarget,
         model: Option<&Model>,
+        dovi: Option<&nocebo::dovi::Metadata>,
     ) -> Result<Self> {
-        Self::build(gpu, desc, target, model, false)
+        Self::build(gpu, desc, target, model, dovi, false)
     }
     pub fn streaming(
         gpu: &Renderer,
         desc: Description,
         target: PlaybackTarget,
         model: Option<&Model>,
+        dovi: Option<&nocebo::dovi::Metadata>,
     ) -> Result<Self> {
-        Self::build(gpu, desc, target, model, true)
+        Self::build(gpu, desc, target, model, dovi, true)
     }
     fn build(
         gpu: &Renderer,
         desc: Description,
         mut target: PlaybackTarget,
         model: Option<&Model>,
+        dovi: Option<&nocebo::dovi::Metadata>,
         streaming: bool,
     ) -> Result<Self> {
         target.pixel_aspect = desc.aspect;
@@ -113,7 +116,15 @@ impl Video {
         } else {
             None
         };
-        let playback = gpu.playback(desc.size, target, desc.settings(), Effects::default())?;
+        let playback = gpu.playback(
+            desc.size,
+            target,
+            desc.settings(),
+            Effects {
+                dovi,
+                ..Default::default()
+            },
+        )?;
         Ok(Self { playback, upscale })
     }
     // Offline benchmark always runs the full model.
@@ -283,17 +294,13 @@ impl Screen {
             texture_binding_view_dimension: None,
             view_formats: &[T::Rgba8UnormSrgb],
         });
-        let cnn = if streaming {
-            pollster::block_on(Upscaler::buffered(
-                device,
-                &input,
-                &model.layers,
-                &model.kernels,
-                model.buffer_frames,
-            ))?
-        } else {
-            pollster::block_on(Upscaler::new(device, &input, &model.layers, &model.kernels))?
-        };
+        let cnn = pollster::block_on(Upscaler::for_renderer(
+            gpu,
+            &input,
+            &model.layers,
+            &model.kernels,
+            streaming.then_some(model.buffer_frames),
+        ))?;
         eprintln!(
             "Anime4K {}: {} passes, {} feature maps, {}x{} -> {}x{}",
             model.name,
@@ -331,7 +338,7 @@ impl Screen {
             depth_stencil: None,
             multisample: Default::default(),
             multiview_mask: None,
-            cache: None,
+            cache: gpu.pipeline_cache(),
         });
         // Sampling through an sRGB view compensates the surface's sRGB write.
         let sampler = device.create_sampler(&wgpu::SamplerDescriptor {

@@ -26,7 +26,7 @@ target/release/nocebo-cli raw --help
 
 ### 播放本地视频
 
-[FFmpeg 播放示例](examples/ffmpeg/src/main.rs)使用独立的 Cargo workspace 和锁文件。只有示例通过 ffmpeg-next 动态链接系统 FFmpeg，主工作区构建和测试无需安装 FFmpeg、winit 或 CPAL。
+[FFmpeg 播放示例](examples/ffmpeg/src/main.rs)使用独立的 Cargo workspace 和锁文件。[nocebo-ffmpeg 适配层](crates/nocebo-ffmpeg/README.md)和示例通过 ffmpeg-next 动态链接系统 FFmpeg，主工作区构建和测试无需安装 FFmpeg、winit 或 CPAL。
 
 在 Debian 上可用以下命令安装示例的构建依赖并播放文件。已在 FFmpeg 7.1 上验证。
 
@@ -53,7 +53,7 @@ cargo run --release --locked -- --hwaccel dmabuf movie.mp4
 
 Linux 桌面同时提供 Wayland 和 X11 时，`--hwaccel vulkan` 使用 XWayland 窗口，兼容独显无法向原生 Wayland 窗口呈现的双 GPU 配置。仅提供 Wayland 时仍使用原生窗口。AV1 硬解要求系统 FFmpeg 包含原生 `av1` 解码器。
 
-示例按时间戳调度音视频，落后时跳过过期画面。软件解码时常见 8/10 位 YUV 帧按行去除填充后上传，其他像素格式通过 libswscale 转为 RGBA8。nocebo 负责等比例缩放、颜色处理和窗口呈现。PQ 和 HLG 输入假定峰值为 1000 nit，映射至 SDR。音频由 libswresample 重采样后交给 CPAL。暂未实现跳转和字幕。
+示例按时间戳调度音视频，落后时跳过过期画面。软件解码时常见 8/10 位 YUV 帧按行去除填充后上传，其他像素格式通过 libswscale 转为 RGBA8。nocebo 负责等比例缩放、颜色处理和窗口呈现。PQ 和 HLG 输入按 MaxCLL、母版峰值、默认 1000 nit 的顺序选择源峰值，映射至 SDR。音频由 libswresample 重采样后交给 CPAL。暂未实现跳转和字幕。
 
 ### Anime4K 超分辨率实验
 
@@ -147,11 +147,22 @@ async fn resize(frame: &[u8]) -> Result<Vec<u8>, nocebo::Error> {
 | `Presenter::present` | 将编码纹理呈现到已配置的非 sRGB 表面，返回 true 时应重新配置表面 |
 | `set_mix`、`submit_sample` | 线性光混合两帧。可配合 timeline::FrameQueue 按递增时间戳采样 |
 | `flow` | 打开 motion_compensation 后，返回每个 8×8 块的双向位移纹理，RG 正向，BA 反向 |
+| `set_color_controls` | 更新亮度、对比度、饱和度、色相、伽马和色温。播放时下次绘制生效，离屏计划调用 resubmit |
+| `Playback::snapshot_rgba8` | 对 8 位 RGBA/BGRA 目标截图，包含黑边和字幕。返回紧密排列的 RGBA8 |
+| `set_texture_neighbor`、`set_yuv_neighbor` | 保存前后帧的 GPU 快照，输入可为 RGBA、原生 NV12/P010 或独立 YUV 平面 |
 | `set_neighbors` | YADIF/BWDIF 风格去隔行所需前后帧，流边界可重复当前帧。每次切换当前帧要同步更新 |
 | `set_overlay` | 计划创建时预留 overlay_size。输入目标编码空间的直通 RGBA8 位图，可用于字幕 |
 | `Renderer::compositor` | 在透明画布上按时间、z 顺序、矩形、适配方式和不透明度合成图层，返回 RGBA16Float |
 
 同一计划的帧及其相邻帧共用颜色与颗粒参数。合成器要求图层有相同原色和传递函数。需要线性光合成时，各层先输出相同白点与峰值的线性 RGBA16Float，再用另一个 Plan 编码合成结果。
+
+### 几何和调色
+
+`Geometry::crop_f32` 使用旋转前的源像素坐标，格式为 `[x, y, width, height]`，与整数 `crop` 互斥。`zoom_pan(src, zoom, pan)` 在已有裁剪内缩放，倍率从 1 开始。平移范围是 −1 到 1，0 表示居中。着色器在重建场后进行亚像素采样，按旋转后的轴应用 `flip_x` 和 `flip_y`。
+
+`Effects::controls` 默认全零。色相以度为单位，范围 ±180，其余参数范围 ±100。调色在显示线性 RGB 上执行，位于色调映射之后、字幕混合之前。色温是红蓝通道的相对增益。暂停时可用 `playback.video().set_color_controls(controls)?` 调色，无需重新上传帧。
+
+设备启用 `wgpu::Features::PIPELINE_CACHE` 时，`Renderer::from_device` 创建空缓存。`Renderer::pipeline_cache` 返回句柄，宿主可通过 `get_data` 导出数据。只可使用来源可信且满足 wgpu 安全契约的数据恢复缓存，再通过 `Renderer::with_pipeline_cache` 传入。`Upscaler::for_renderer` 复用同一缓存。
 
 ### 颜色、HDR 和自定义处理
 
@@ -205,7 +216,7 @@ cargo test --locked -p nocebo --test libass -- --ignored
 
 ## 使用边界
 
-- 宿主负责窗口创建、表面配置、视频解码和元数据解析。输入支持主机字节及同一 wgpu 设备上的纹理，暂未提供原生 DMA-BUF 或 FFmpeg 硬件帧导入。
+- 宿主负责窗口创建、表面配置、视频解码和元数据解析。输入支持主机字节及同一 wgpu 设备上的纹理，独立适配层支持 Linux 的 Vulkan Video 和 DMA-BUF 导入。
 - 颗粒使用种子生成的统计近似，去隔行采用边缘和运动信息，ST 2094 无锚点时使用近似曲线。这些模式未做标准一致性认证。
 
 ## 性能复现
