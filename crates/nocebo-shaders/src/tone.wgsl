@@ -84,7 +84,7 @@ fn compress(v:f32,ratio:f32)->f32{
         default:{return v;}
     }
 }
-fn display_rgb(input:vec3f,maximum:f32)->vec3f{
+fn mapped_rgb(input:vec3f,maximum:f32)->vec3f{
     let basis=mat3x3f(cfg.rows[0].xyz,cfg.rows[1].xyz,cfg.rows[2].xyz);
     let device=(input*basis)/cfg.levels.y;
     var result=device;
@@ -101,4 +101,23 @@ fn display_rgb(input:vec3f,maximum:f32)->vec3f{
     let spans=select(vec3f(gray),vec3f(1.0-gray),direction>vec3f(0));
     let reach=spans/max(abs(direction),vec3f(1e-8));
     return saturate(vec3f(gray)+min(reach.x,min(reach.y,reach.z))*direction);
+}
+
+// Adjust display-linear RGB before compositing the overlay. Rotate the
+// blue and red differences about luma and reconstruct green to retain luma.
+fn display_rgb(input:vec3f,maximum:f32)->vec3f {
+    let rgb=mapped_rgb(input,maximum);
+    let h=cfg.hue_warmth;
+    if h.w==0.0 {return rgb;}
+    let a=cfg.adjustments;
+    let weights=cfg.output_weights.xyz;
+    let y=dot(rgb,weights);
+    let cb=(rgb.b-y)/(1.0-weights.b);
+    let cr=(rgb.r-y)/(1.0-weights.r);
+    let b=(cb*h.x-cr*h.y)*(1.0-weights.b);
+    let r=(cr*h.x+cb*h.y)*(1.0-weights.r);
+    let chroma=vec3f(r,-(r*weights.r+b*weights.b)/weights.g,b);
+    let adjusted=(y+a.z*chroma-0.5)*a.y+0.5+a.x;
+    let gains=vec3f(1.0+0.25*h.z,1.0,1.0-0.25*h.z);
+    return pow(saturate(adjusted*gains),vec3f(a.w));
 }

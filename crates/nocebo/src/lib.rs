@@ -31,6 +31,8 @@ pub enum Error {
     Surface { reason: String },
     #[snafu(display("peak must be 1..=10000 nits and dither depth must be 1..=8"))]
     Color,
+    #[snafu(display("color controls require ±100 percent or ±180 degrees for hue"))]
+    Controls,
     #[snafu(display("invalid debanding parameters"))]
     Deband,
     #[snafu(display("invalid Dolby Vision metadata or frame configuration"))]
@@ -63,7 +65,7 @@ mod playback;
 pub use playback::{Playback, PlaybackTarget, PresentStatus};
 mod motion;
 pub use frame::{Format, Plane};
-pub use interop::Presenter;
+pub use interop::{Neighbor, Presenter};
 
 /// Spatial debanding before linearization. Threshold and grain use thousandths
 /// of the signal range. Radius is in source pixels.
@@ -172,6 +174,7 @@ impl Settings {
 }
 
 pub struct Renderer {
+    cache: Option<wgpu::PipelineCache>,
     device: wgpu::Device,
     queue: wgpu::Queue,
     direct: wgpu::ComputePipeline,
@@ -182,7 +185,7 @@ pub struct Renderer {
     deinterlace: wgpu::ComputePipeline,
     grain: wgpu::ComputePipeline,
     import: wgpu::ComputePipeline,
-    import_yuv: [wgpu::ComputePipeline; 2],
+    import_yuv: [wgpu::ComputePipeline; 3],
     scale: wgpu::ComputePipeline,
     ewa: wgpu::ComputePipeline,
     transform: wgpu::ComputePipeline,
@@ -241,10 +244,11 @@ pub struct Plan {
     dovi: Option<(wgpu::Buffer, wgpu::Buffer)>,
     needs_el: bool,
     neighbors: Option<(wgpu::Buffer, wgpu::Buffer)>,
-    needs_neighbors: bool,
+    needs_neighbors: [bool; 2],
+    uniform: wgpu::Buffer,
     hdr10: Option<wgpu::Buffer>,
     import: wgpu::ComputePipeline,
-    import_yuv: [wgpu::ComputePipeline; 2],
+    import_yuv: [wgpu::ComputePipeline; 3],
     peak: Option<wgpu::Buffer>,
     overlay: (wgpu::Buffer, [u32; 2]),
     mix: Option<(wgpu::Buffer, wgpu::Buffer)>,
@@ -288,6 +292,27 @@ impl Renderer {
     }
     /// The queue must belong to this device with standard WebGPU limits.
     pub fn from_device(device: wgpu::Device, queue: wgpu::Queue) -> Self {
+        let cache = device
+            .features()
+            .contains(wgpu::Features::PIPELINE_CACHE)
+            .then(|| {
+                // SAFETY: an empty cache never imports external driver data.
+                unsafe {
+                    device.create_pipeline_cache(&wgpu::PipelineCacheDescriptor {
+                        label: Some("nocebo"),
+                        data: None,
+                        fallback: true,
+                    })
+                }
+            });
+        Self::with_pipeline_cache(device, queue, cache)
+    }
+    /// Share a host-managed wgpu cache from this device, including prewarmed pipelines.
+    pub fn with_pipeline_cache(
+        device: wgpu::Device,
+        queue: wgpu::Queue,
+        cache: Option<wgpu::PipelineCache>,
+    ) -> Self {
         let compile = |label: &str, source: &str| {
             let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
                 label: Some(label),
@@ -299,7 +324,7 @@ impl Renderer {
                 layout: None,
                 entry_point: Some("main"),
                 compilation_options: Default::default(),
-                cache: None,
+                cache: cache.as_ref(),
             })
         };
         Self {
@@ -310,8 +335,12 @@ impl Renderer {
             motion: compile("motion", nocebo_shaders::MOTION),
             pyramid: compile("pyramid", nocebo_shaders::PYRAMID),
             composite: compile("composite", nocebo_shaders::COMPOSITE),
-            import_yuv: [false, true]
-                .map(|ten_bit| compile("import yuv", &nocebo_shaders::import_yuv(ten_bit))),
+            import_yuv: [
+                nocebo_shaders::import_yuv(false),
+                nocebo_shaders::import_yuv(true),
+                nocebo_shaders::import_p010(),
+            ]
+            .map(|code| compile("import yuv", &code)),
             import: compile("import", nocebo_shaders::IMPORT),
             ewa: compile("ewa", nocebo_shaders::EWA),
             transform: compile("transform", nocebo_shaders::TRANSFORM),
@@ -322,9 +351,13 @@ impl Renderer {
             ),
             scale: compile("scale", nocebo_shaders::SCALE),
             encode: compile("encode", nocebo_shaders::ENCODE),
+            cache,
             device,
             queue,
         }
+    }
+    pub fn pipeline_cache(&self) -> Option<&wgpu::PipelineCache> {
+        self.cache.as_ref()
     }
     pub fn plan(&self, src: [u32; 2], dst: [u32; 2], settings: Settings) -> Result<Plan, Error> {
         self.plan_with(src, dst, settings, Effects::default())
@@ -458,7 +491,8 @@ impl Renderer {
             usage: B::STORAGE | B::COPY_DST,
             contents: bytemuck::cast_slice(&dv_data),
         });
-        let mut params = [0u8; 224];
+        let mut params = [0u8; 256];
+        params[224..].copy_from_slice(&effects.controls.params()?);
         params[..144].copy_from_slice(&settings.params()?);
         let uniform = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: Some("color"),
@@ -508,6 +542,7 @@ impl Renderer {
             ) {
             Some(interop::PlaneDecoder::new(
                 device,
+                self.cache.clone(),
                 settings.format.ten_bit(),
                 uniform.clone(),
                 view.clone(),
@@ -759,6 +794,7 @@ impl Renderer {
             if let Some((target, layout)) = presentation {
                 screen = Some(playback::Screen::new(
                     device,
+                    self.cache.as_ref(),
                     target,
                     layout,
                     settings,
@@ -804,8 +840,9 @@ impl Renderer {
                 grain,
                 dovi: effects.dovi.map(|_| (dv, el)),
                 needs_el: layer_size > 4,
-                needs_neighbors: neighbors.is_some(),
+                needs_neighbors: [neighbors.is_some(); 2],
                 neighbors,
+                uniform: uniform.clone(),
                 hdr10: (settings.tone_map == ToneMap::St2094_40).then_some(uniform),
                 len,
                 output,
@@ -839,7 +876,7 @@ impl Plan {
     }
 
     fn check_inputs(&self) -> Result<(), Error> {
-        if self.needs_neighbors {
+        if self.needs_neighbors.contains(&true) {
             return Err(Error::Layout);
         }
         if self.needs_el {
@@ -895,12 +932,13 @@ impl Plan {
         consume: impl FnOnce(&[u8], usize, usize) -> R,
     ) -> Result<R, Error> {
         let encoder = self.record(frame)?;
-        self.readback(encoder, consume)
+        self.readback(&self.output.clone(), encoder, consume)
     }
     /// Read the last submitted texture without rerendering.
     #[cfg(not(target_arch = "wasm32"))]
     pub fn download(&mut self) -> Result<Vec<u8>, Error> {
         self.readback(
+            &self.output.clone(),
             self.device.create_command_encoder(&Default::default()),
             owned_pixels,
         )
@@ -908,12 +946,13 @@ impl Plan {
     #[cfg(not(target_arch = "wasm32"))]
     fn readback<R>(
         &mut self,
+        texture: &wgpu::Texture,
         mut encoder: wgpu::CommandEncoder,
         consume: impl FnOnce(&[u8], usize, usize) -> R,
     ) -> Result<R, Error> {
-        let size = self.output.size();
+        let size = texture.size();
         let row = size.width
-            * if self.output.format() == wgpu::TextureFormat::Rgba16Float {
+            * if texture.format() == wgpu::TextureFormat::Rgba16Float {
                 8
             } else {
                 4
@@ -922,6 +961,9 @@ impl Plan {
         let bytes = pitch as u64 * size.height as u64;
         if bytes > self.device.limits().max_buffer_size {
             return Err(Error::Size);
+        }
+        if self.staging.as_ref().is_some_and(|b| b.size() != bytes) {
+            self.staging = None;
         }
         let buffer = self.staging.get_or_insert_with(|| {
             self.device.create_buffer(&wgpu::BufferDescriptor {
@@ -932,7 +974,7 @@ impl Plan {
             })
         });
         encoder.copy_texture_to_buffer(
-            self.output.as_image_copy(),
+            texture.as_image_copy(),
             wgpu::TexelCopyBufferInfo {
                 buffer,
                 layout: wgpu::TexelCopyBufferLayout {

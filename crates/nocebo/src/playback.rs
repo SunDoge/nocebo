@@ -52,6 +52,7 @@ pub(super) struct Screen {
 impl Screen {
     pub(super) fn new(
         device: &wgpu::Device,
+        cache: Option<&wgpu::PipelineCache>,
         target: PlaybackTarget,
         layout: PlaybackSchedule,
         settings: Settings,
@@ -80,7 +81,7 @@ impl Screen {
             depth_stencil: None,
             multisample: Default::default(),
             multiview_mask: None,
-            cache: None,
+            cache,
         });
         let [x, y] = layout.offset;
         let flags = u32::from(layout.overlay) | (u32::from(layout.dither) << 1);
@@ -224,6 +225,46 @@ impl Renderer {
     }
 }
 impl Playback {
+    /// Render the cached frame, bars and overlay into tightly packed RGBA8.
+    /// Supports 8-bit RGBA/BGRA attachments, including their sRGB variants.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn snapshot_rgba8(&mut self) -> Result<Vec<u8>, Error> {
+        let target = self.screen.target;
+        let bgra = match target.format {
+            T::Bgra8Unorm | T::Bgra8UnormSrgb => true,
+            T::Rgba8Unorm | T::Rgba8UnormSrgb => false,
+            _ => return Err(Error::Layout),
+        };
+        let [width, height] = target.size;
+        let device = &self.video.device;
+        let texture = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("playback snapshot"),
+            size: wgpu::Extent3d {
+                width,
+                height,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: target.format,
+            usage: wgpu::TextureUsages::COPY_SRC | wgpu::TextureUsages::RENDER_ATTACHMENT,
+            texture_binding_view_dimension: None,
+            view_formats: &[],
+        });
+        let mut encoder = device.create_command_encoder(&Default::default());
+        self.record_draw(&mut encoder, &texture)?;
+        let mut pixels = self
+            .video
+            .readback(&texture, encoder, crate::owned_pixels)?;
+        if bgra {
+            for pixel in pixels.as_chunks_mut::<4>().0 {
+                pixel.swap(0, 2);
+            }
+        }
+        Ok(pixels)
+    }
+
     /// The input stage accepts all Plan submission methods, including decoded
     /// GPU planes and timeline samples. Its output is premultiplied linear nits.
     pub fn video(&mut self) -> &mut Plan {

@@ -38,7 +38,7 @@ impl Renderer {
                 layout: None,
                 entry_point: Some("main"),
                 compilation_options: Default::default(),
-                cache: None,
+                cache: self.cache.as_ref(),
             });
         if let Some(error) = scope.pop().await {
             return Err(Error::Shader { source: error });
@@ -51,14 +51,78 @@ impl Renderer {
         plan
     }
 }
+/// Temporal reference for motion-adaptive deinterlacing.
+#[derive(Clone, Copy, Debug)]
+pub enum Neighbor {
+    Previous,
+    Next,
+}
 impl Plan {
+    fn neighbor(&self, side: Neighbor) -> Result<&wgpu::Buffer, Error> {
+        let (a, b) = self.neighbors.as_ref().ok_or(Error::Layout)?;
+        Ok(match side {
+            Neighbor::Previous => a,
+            Neighbor::Next => b,
+        })
+    }
+    /// Keep a GPU-only snapshot of one reference before the decoder recycles it.
+    pub fn set_texture_neighbor(
+        &mut self,
+        side: Neighbor,
+        texture: &wgpu::Texture,
+    ) -> Result<(), Error> {
+        let dst = self.neighbor(side)?;
+        let pass = if matches!(texture.format(), T::NV12 | T::P010) {
+            let [y, uv] = self.native_views(texture)?;
+            self.pack_planes(&[y, uv], dst, true)
+        } else {
+            self.pack_rgba(texture, dst)?
+        };
+        self.submit_neighbor(side, pass);
+        Ok(())
+    }
+    pub fn set_yuv_neighbor(
+        &mut self,
+        side: Neighbor,
+        planes: &[&wgpu::Texture],
+    ) -> Result<(), Error> {
+        self.validate_planes(planes)?;
+        let views = planes
+            .iter()
+            .map(|p| p.create_view(&Default::default()))
+            .collect::<Vec<_>>();
+        let pass = self.pack_planes(&views, self.neighbor(side)?, false);
+        self.submit_neighbor(side, pass);
+        Ok(())
+    }
+    fn submit_neighbor(&mut self, side: Neighbor, pass: crate::Pass) {
+        let mut encoder = self.device.create_command_encoder(&Default::default());
+        pass.record(&mut encoder);
+        self.queue.submit([encoder.finish()]);
+        self.needs_neighbors[side as usize] = false;
+    }
+    /// Validate shared device and queue ownership before importing native frames.
+    pub fn belongs_to(&self, gpu: &Renderer) -> bool {
+        self.device == gpu.device && self.queue == gpu.queue
+    }
+    pub fn input_layout(&self) -> (Format, [u32; 2]) {
+        (self.format, self.src)
+    }
     pub fn output(&self) -> &wgpu::Texture {
         &self.output
     }
     /// Import a same-device, single-sampled, sampled RGBA/BGRA texture on GPU.
     pub fn submit_texture(&mut self, texture: &wgpu::Texture) -> Result<&wgpu::Texture, Error> {
-        if self.needs_neighbors
-            || !matches!(self.format, Format::Rgba8 | Format::Rgba16Float)
+        self.check_inputs()?;
+        let pass = self.pack_rgba(texture, &self.input)?;
+        let mut encoder = self.device.create_command_encoder(&Default::default());
+        pass.record(&mut encoder);
+        self.dispatch(&mut encoder);
+        self.queue.submit([encoder.finish()]);
+        Ok(&self.output)
+    }
+    fn pack_rgba(&self, texture: &wgpu::Texture, dst: &wgpu::Buffer) -> Result<crate::Pass, Error> {
+        if !matches!(self.format, Format::Rgba8 | Format::Rgba16Float)
             || !matches!(
                 texture.format(),
                 T::Rgba8Unorm | T::Bgra8Unorm | T::Rgba16Float | T::Rgb10a2Unorm
@@ -72,30 +136,15 @@ impl Plan {
             return Err(Error::Layout);
         }
         let view = texture.create_view(&Default::default());
-        let group = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("import"),
-            layout: &self.import.get_bind_group_layout(0),
-            entries: &[
-                wgpu::BindGroupEntry {
-                    binding: 0,
-                    resource: wgpu::BindingResource::TextureView(&view),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 1,
-                    resource: self.input.as_entire_binding(),
-                },
+        Ok(crate::Pass::new(
+            &self.device,
+            &self.import,
+            self.src,
+            [
+                wgpu::BindingResource::TextureView(&view),
+                dst.as_entire_binding(),
             ],
-        });
-        let mut encoder = self.device.create_command_encoder(&Default::default());
-        {
-            let mut pass = encoder.begin_compute_pass(&Default::default());
-            pass.set_pipeline(&self.import);
-            pass.set_bind_group(0, &group, &[]);
-            pass.dispatch_workgroups(self.src[0].div_ceil(8), self.src[1].div_ceil(8), 1);
-        }
-        self.dispatch(&mut encoder);
-        self.queue.submit([encoder.finish()]);
-        Ok(&self.output)
+        ))
     }
 }
 
@@ -162,54 +211,39 @@ impl Presenter {
 
 impl Plan {
     /// Sample both planes of a native NV12/P010 texture without staging.
-    /// Requires direct plane sampling in the playback plan. Decoder padding
+    /// Uses direct sampling when available, otherwise packs on GPU. Decoder padding
     /// on the right and bottom is ignored. The caller synchronizes writes.
     pub fn submit_multiplanar(&mut self, texture: &wgpu::Texture) -> Result<&wgpu::Texture, Error> {
-        use wgpu::{BindingResource::TextureView as View, TextureAspect as A};
-        let decoder = self.plane_decoder.as_mut().ok_or(Error::Layout)?;
-        if !matches!(
-            (self.format, texture.format()),
-            (Format::Nv12, T::NV12) | (Format::P010, T::P010)
-        ) || texture.width() < self.src[0]
-            || texture.height() < self.src[1]
-            || texture.depth_or_array_layers() != 1
-            || texture.sample_count() != 1
-            || !texture.usage().contains(U::TEXTURE_BINDING)
-            || self.needs_neighbors
-            || self.needs_el
-        {
-            return Err(Error::Layout);
-        }
-        let [y, uv] = [A::Plane0, A::Plane1].map(|aspect| {
-            texture.create_view(&wgpu::TextureViewDescriptor {
-                aspect,
-                format: texture.format().aspect_specific_format(aspect),
-                ..Default::default()
-            })
-        });
-        // P010 plane views are normalized floats, unlike separate R16Uint textures.
-        let pipeline = if self.format == Format::P010 {
-            decoder
-                .normalized
-                .get_or_insert_with(|| PlaneDecoder::pipeline(&self.device, false))
+        use wgpu::BindingResource::TextureView as View;
+        self.check_inputs()?;
+        let [y, uv] = self.native_views(texture)?;
+        let pass = if let Some(decoder) = self.plane_decoder.as_mut() {
+            // P010 plane views are normalized floats, unlike separate R16Uint textures.
+            let pipeline = if self.format == Format::P010 {
+                decoder.normalized.get_or_insert_with(|| {
+                    PlaneDecoder::pipeline(&self.device, false, decoder.cache.as_ref())
+                })
+            } else {
+                &decoder.pipeline
+            };
+            self.decoded_planes = true;
+            crate::Pass::new(
+                &self.device,
+                pipeline,
+                self.src,
+                [
+                    decoder.uniform.as_entire_binding(),
+                    View(&y),
+                    View(&uv),
+                    View(&uv),
+                    View(&decoder.output),
+                ],
+            )
         } else {
-            &decoder.pipeline
+            self.pack_planes(&[y, uv], &self.input, true)
         };
-        let pass = crate::Pass::new(
-            &self.device,
-            pipeline,
-            self.src,
-            [
-                decoder.uniform.as_entire_binding(),
-                View(&y),
-                View(&uv),
-                View(&uv),
-                View(&decoder.output),
-            ],
-        );
         let mut encoder = self.device.create_command_encoder(&Default::default());
         pass.record(&mut encoder);
-        self.decoded_planes = true;
         self.dispatch(&mut encoder);
         self.queue.submit([encoder.finish()]);
         Ok(&self.output)
@@ -228,11 +262,50 @@ impl Plan {
         &mut self,
         planes: &[&wgpu::Texture],
     ) -> Result<wgpu::CommandEncoder, Error> {
-        use wgpu::BindingResource::TextureView as View;
-        use wgpu::util::DeviceExt;
-        let layout = self.format.layout(self.src).ok_or(Error::Layout)?;
-        if layout.len() < 2 || layout.len() != planes.len() || self.needs_neighbors || self.needs_el
+        self.check_inputs()?;
+        self.validate_planes(planes)?;
+        let mut encoder = self.device.create_command_encoder(&Default::default());
+        if let Some(decoder) = &mut self.plane_decoder {
+            decoder.record(&self.device, self.src, planes, &mut encoder);
+            self.decoded_planes = true;
+            self.dispatch(&mut encoder);
+            return Ok(encoder);
+        }
+        let views = planes
+            .iter()
+            .map(|t| t.create_view(&Default::default()))
+            .collect::<Vec<_>>();
+        self.pack_planes(&views, &self.input, false)
+            .record(&mut encoder);
+        self.dispatch(&mut encoder);
+        Ok(encoder)
+    }
+    fn native_views(&self, texture: &wgpu::Texture) -> Result<[wgpu::TextureView; 2], Error> {
+        use wgpu::TextureAspect as A;
+
+        if !matches!(
+            (self.format, texture.format()),
+            (Format::Nv12, T::NV12) | (Format::P010, T::P010)
+        ) || texture.width() < self.src[0]
+            || texture.height() < self.src[1]
+            || texture.depth_or_array_layers() != 1
+            || texture.sample_count() != 1
+            || !texture.usage().contains(U::TEXTURE_BINDING)
+            || texture.dimension() != wgpu::TextureDimension::D2
         {
+            return Err(Error::Layout);
+        }
+        Ok([A::Plane0, A::Plane1].map(|aspect| {
+            texture.create_view(&wgpu::TextureViewDescriptor {
+                aspect,
+                format: texture.format().aspect_specific_format(aspect),
+                ..Default::default()
+            })
+        }))
+    }
+    fn validate_planes(&self, planes: &[&wgpu::Texture]) -> Result<(), Error> {
+        let layout = self.format.layout(self.src).ok_or(Error::Layout)?;
+        if layout.len() < 2 || layout.len() != planes.len() {
             return Err(Error::Layout);
         }
         let ten = self.format.ten_bit();
@@ -255,39 +328,47 @@ impl Plan {
                 return Err(Error::Layout);
             }
         }
-        let mut encoder = self.device.create_command_encoder(&Default::default());
-        if let Some(decoder) = &mut self.plane_decoder {
-            decoder.record(&self.device, self.src, planes, &mut encoder);
-            self.decoded_planes = true;
-            self.dispatch(&mut encoder);
-            return Ok(encoder);
-        }
+        Ok(())
+    }
+    fn pack_planes(
+        &self,
+        views: &[wgpu::TextureView],
+        dst: &wgpu::Buffer,
+        native: bool,
+    ) -> crate::Pass {
+        use wgpu::{BindingResource::TextureView as View, util::DeviceExt};
+        let [w, h] = self.src;
+        let paired = views.len() == 2;
+        let [cw, ch] = if native {
+            [w.div_ceil(2), h.div_ceil(2)]
+        } else {
+            let tex = views[1].texture();
+            [tex.width(), tex.height()]
+        };
         let uniform = self
             .device
             .create_buffer_init(&wgpu::util::BufferInitDescriptor {
-                label: Some("UV layout"),
+                label: Some("active plane dimensions"),
                 usage: wgpu::BufferUsages::UNIFORM,
-                contents: &u32::from(paired).to_le_bytes(),
+                contents: bytemuck::cast_slice(&[w, h, cw, ch | (u32::from(paired) << 31)]),
             });
-        let views = planes
-            .iter()
-            .map(|tex| tex.create_view(&Default::default()))
-            .collect::<Vec<_>>();
-        let stage = crate::Pass::new(
+        let pipeline = if native && self.format == Format::P010 {
+            2
+        } else {
+            usize::from(self.format.ten_bit())
+        };
+        crate::Pass::new(
             &self.device,
-            &self.import_yuv[usize::from(ten)],
+            &self.import_yuv[pipeline],
             self.src,
             [
                 View(&views[0]),
                 View(&views[1]),
                 View(views.last().unwrap()),
-                self.input.as_entire_binding(),
+                dst.as_entire_binding(),
                 uniform.as_entire_binding(),
             ],
-        );
-        stage.record(&mut encoder);
-        self.dispatch(&mut encoder);
-        Ok(encoder)
+        )
     }
 }
 
@@ -304,6 +385,7 @@ fn acquire(surface: &wgpu::Surface<'_>) -> Result<(wgpu::SurfaceTexture, bool), 
 
 /// A single cached binding set keeps memory bounded for rotating decoder pools.
 pub(super) struct PlaneDecoder {
+    cache: Option<wgpu::PipelineCache>,
     pipeline: wgpu::ComputePipeline,
     normalized: Option<wgpu::ComputePipeline>,
     uniform: wgpu::Buffer,
@@ -314,19 +396,25 @@ pub(super) struct PlaneDecoder {
 impl PlaneDecoder {
     pub(super) fn new(
         device: &wgpu::Device,
+        cache: Option<wgpu::PipelineCache>,
         ten: bool,
         uniform: wgpu::Buffer,
         output: wgpu::TextureView,
     ) -> Self {
         Self {
-            pipeline: Self::pipeline(device, ten),
+            pipeline: Self::pipeline(device, ten, cache.as_ref()),
+            cache,
             normalized: None,
             uniform,
             output,
             cached: None,
         }
     }
-    fn pipeline(device: &wgpu::Device, ten: bool) -> wgpu::ComputePipeline {
+    fn pipeline(
+        device: &wgpu::Device,
+        ten: bool,
+        cache: Option<&wgpu::PipelineCache>,
+    ) -> wgpu::ComputePipeline {
         let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("sample YUV planes"),
             source: wgpu::ShaderSource::Wgsl(nocebo_shaders::decode_yuv(ten).into()),
@@ -337,7 +425,7 @@ impl PlaneDecoder {
             layout: None,
             entry_point: Some("main"),
             compilation_options: Default::default(),
-            cache: None,
+            cache,
         })
     }
     fn record(

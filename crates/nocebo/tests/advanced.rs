@@ -638,3 +638,200 @@ fn scene_layers() {
         .unwrap();
     assert_eq!(output.download().unwrap(), RED.repeat(2));
 }
+
+#[test]
+fn controls_update_cached_picture_and_snapshot_without_affecting_subtitles() {
+    let mut player = gpu()
+        .playback(
+            [2, 1],
+            PlaybackTarget::new([2, 1], wgpu::TextureFormat::Bgra8UnormSrgb),
+            Settings::default(),
+            Effects {
+                overlay_size: Some([1, 1]),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    player.video().submit(&RED.repeat(2)).unwrap();
+    player.video().set_overlay([1, 0], [1, 1], &BLUE).unwrap();
+    assert_eq!(player.snapshot_rgba8().unwrap(), [RED, BLUE].concat());
+    player
+        .video()
+        .set_color_controls(ColorControls {
+            saturation: -100,
+            ..Default::default()
+        })
+        .unwrap();
+    let adjusted = player.snapshot_rgba8().unwrap();
+    assert_eq!(adjusted[0], adjusted[1]);
+    assert_eq!(adjusted[1], adjusted[2]);
+    assert_eq!(&adjusted[4..], &BLUE);
+    assert!(
+        player
+            .video()
+            .set_color_controls(ColorControls {
+                hue: 181,
+                ..Default::default()
+            })
+            .is_err()
+    );
+    player
+        .video()
+        .set_color_controls(ColorControls::default())
+        .unwrap();
+    assert_eq!(player.snapshot_rgba8().unwrap(), [RED, BLUE].concat());
+}
+
+#[test]
+fn color_controls_direct_and_staged_match() {
+    let mut direct = gpu().plan([1, 1], [1, 1], Settings::default()).unwrap();
+    let sample = [130, 85, 190, 255];
+    let neutral = direct.render(&sample).unwrap();
+    for controls in [
+        ColorControls {
+            brightness: 10,
+            ..Default::default()
+        },
+        ColorControls {
+            contrast: 40,
+            ..Default::default()
+        },
+        ColorControls {
+            hue: -90,
+            ..Default::default()
+        },
+        ColorControls {
+            temperature: 60,
+            ..Default::default()
+        },
+        ColorControls {
+            gamma: 50,
+            ..Default::default()
+        },
+        ColorControls {
+            saturation: -100,
+            ..Default::default()
+        },
+    ] {
+        direct.set_color_controls(controls).unwrap();
+        direct.resubmit().unwrap();
+        let changed = direct.download().unwrap();
+        assert_ne!(changed, neutral);
+        let mut staged = gpu()
+            .plan_with(
+                [1, 1],
+                [1, 1],
+                Settings::default(),
+                Effects {
+                    controls,
+                    overlay_size: Some([1, 1]),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        let compare = staged.render(&sample).unwrap();
+        assert!(changed.iter().zip(compare).all(|(a, b)| a.abs_diff(b) <= 1));
+    }
+}
+
+#[test]
+fn fractional_crop_and_vertical_flip() {
+    let make = |rect| {
+        gpu().plan_with(
+            [2, 2],
+            [1, 2],
+            Settings::default(),
+            Effects {
+                geometry: Geometry {
+                    crop_f32: Some(rect),
+                    flip_y: true,
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+        )
+    };
+    let out = make([0.5, 0., 1., 2.])
+        .unwrap()
+        .render(&[RED, BLUE, BLACK, BLACK].concat())
+        .unwrap();
+    assert_eq!(&out[..4], &BLACK);
+    assert!(out[4].abs_diff(188) <= 1 && out[6].abs_diff(188) <= 1);
+    assert!(make([0., 0., f32::NAN, 1.]).is_err());
+    assert!(make([1.25, 0., 1., 1.]).is_err());
+}
+
+#[test]
+fn rgba_temporal_references_stay_on_gpu() {
+    let pixels = [RED, BLUE, RED, BLUE].concat();
+    let mut src = gpu().plan([1, 4], [1, 4], Settings::default()).unwrap();
+    let reference = src.submit(&pixels).unwrap();
+    let mut plan = gpu()
+        .plan_with(
+            [1, 4],
+            [1, 4],
+            Settings::default(),
+            Effects {
+                geometry: Geometry {
+                    field: Field::Top,
+                    deinterlace: Deinterlace::Bwdif,
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    plan.set_texture_neighbor(Neighbor::Previous, reference)
+        .unwrap();
+    assert!(plan.submit_texture(reference).is_err());
+    plan.set_texture_neighbor(Neighbor::Next, reference)
+        .unwrap();
+    plan.submit_texture(reference).unwrap();
+    assert_eq!(plan.download().unwrap(), pixels);
+}
+
+#[test]
+fn shared_pipeline_cache() {
+    let instance = wgpu::Instance::default();
+    let adapter = pollster::block_on(instance.request_adapter(&Default::default())).unwrap();
+    if !adapter.features().contains(wgpu::Features::PIPELINE_CACHE) {
+        return;
+    }
+    let (d, q) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
+        required_features: wgpu::Features::PIPELINE_CACHE,
+        ..Default::default()
+    }))
+    .unwrap();
+    let renderer = Renderer::from_device(d.clone(), q.clone());
+    let cache = renderer.pipeline_cache().unwrap();
+    let bytes = cache.get_data().unwrap();
+    assert!(!bytes.is_empty());
+    // SAFETY: bytes were obtained from the same live device above.
+    let restored = unsafe {
+        d.create_pipeline_cache(&wgpu::PipelineCacheDescriptor {
+            label: None,
+            data: Some(&bytes),
+            fallback: false,
+        })
+    };
+    let warm = Renderer::with_pipeline_cache(d, q, Some(restored));
+    assert_eq!(
+        warm.plan([1, 1], [1, 1], Settings::default())
+            .unwrap()
+            .render(&RED)
+            .unwrap(),
+        RED
+    );
+}
+
+#[test]
+fn zoom_pan_composes_with_active_area() {
+    let original = Geometry {
+        crop: Some([1, 2, 7, 5]),
+        ..Default::default()
+    };
+    let zoom = original.zoom_pan([9, 9], 2., [1., -1.]).unwrap();
+    assert_eq!(zoom.crop, None);
+    assert_eq!(zoom.crop_f32, Some([4.5, 2., 3.5, 2.5]));
+    assert!(original.zoom_pan([9, 9], 0., [0., 0.]).is_err());
+}

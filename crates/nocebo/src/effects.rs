@@ -26,11 +26,63 @@ pub enum Rotation {
     Cw180,
     Cw270,
 }
+/// Signed changes from neutral, in percent (-100..=100) except hue (degrees).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ColorControls {
+    pub brightness: i16,
+    pub contrast: i16,
+    pub saturation: i16,
+    pub hue: i16,
+    pub gamma: i16,
+    pub temperature: i16,
+}
+impl ColorControls {
+    pub(crate) fn params(self) -> Result<[u8; 32], Error> {
+        if !(-180..=180).contains(&self.hue)
+            || [
+                self.brightness,
+                self.contrast,
+                self.saturation,
+                self.gamma,
+                self.temperature,
+            ]
+            .iter()
+            .any(|v| !(-100..=100).contains(v))
+        {
+            return Err(Error::Controls);
+        }
+        let percent = |x: i16| f32::from(x) / 100.;
+        let (sin, cos) = f32::from(self.hue).to_radians().sin_cos();
+        Ok(bytemuck::cast([
+            percent(self.brightness),
+            1. + percent(self.contrast),
+            1. + percent(self.saturation),
+            1. / (1. + percent(self.gamma)).max(0.01),
+            cos,
+            sin,
+            percent(self.temperature),
+            u8::from(self != Self::default()) as f32,
+        ]))
+    }
+}
+impl Plan {
+    /// Playback applies this at draw time. Offscreen plans need resubmit().
+    pub fn set_color_controls(&mut self, controls: ColorControls) -> Result<(), Error> {
+        self.queue
+            .write_buffer(&self.uniform, 224, &controls.params()?);
+        Ok(())
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct Geometry {
     /// x, y, width, height before rotation.
     pub crop: Option<[u32; 4]>,
+    /// Fractional source rectangle [x,y,width,height] in texels, exclusive with crop.
+    pub crop_f32: Option<[f32; 4]>,
     pub rotation: Rotation,
+    /// Flip the rotated output vertically.
+    pub flip_y: bool,
     pub flip_x: bool,
     /// Both passes fields through (weave). Otherwise retain the selected field.
     pub field: Field,
@@ -38,11 +90,49 @@ pub struct Geometry {
     pub bottom_first: bool,
 }
 impl Geometry {
-    pub(crate) fn params(self, src: [u32; 2]) -> Result<([u32; 2], [u8; 32]), Error> {
-        let [x, y, w, h] = self.crop.unwrap_or([0, 0, src[0], src[1]]);
-        if w == 0 || h == 0 || w > src[0] || h > src[1] || x > src[0] - w || y > src[1] - h {
+    /// Zoom within the source crop before rotation. Pan in [-1,1] selects
+    /// the left/top edge, center (0), or right/bottom edge of available travel.
+    pub fn zoom_pan(mut self, src: [u32; 2], zoom: f32, pan: [f32; 2]) -> Result<Self, Error> {
+        if !zoom.is_finite() || zoom < 1. || !pan.iter().all(|x| (-1.0..=1.).contains(x)) {
             return Err(Error::Layout);
         }
+        let [x, y, w, h] = self.rect(src)?;
+        let size = [w / zoom, h / zoom];
+        let mut origin = [x, y];
+        for i in 0..2 {
+            origin[i] = (origin[i] + ([w, h][i] - size[i]) * ((pan[i] + 1.) * 0.5))
+                .min(src[i] as f32 - size[i]);
+        }
+        self.crop = None;
+        self.crop_f32 = Some([origin[0], origin[1], size[0], size[1]]);
+        self.rect(src)?;
+        Ok(self)
+    }
+    fn rect(self, src: [u32; 2]) -> Result<[f32; 4], Error> {
+        let [sw, sh] = src.map(|v| v as f32);
+        let rect = match (self.crop, self.crop_f32) {
+            (Some(_), Some(_)) => return Err(Error::Layout),
+            (Some(rect), None) => rect.map(|v| v as f32),
+            (None, Some(rect)) => rect,
+            _ => [0., 0., sw, sh],
+        };
+        let [x, y, width, height] = rect;
+        if !rect.iter().all(|v| v.is_finite())
+            || x < 0.
+            || y < 0.
+            || width <= 0.
+            || height <= 0.
+            || x > sw - width
+            || y > sh - height
+        {
+            return Err(Error::Layout);
+        }
+        Ok(rect)
+    }
+    pub(crate) fn params(self, src: [u32; 2]) -> Result<([u32; 2], [u8; 32]), Error> {
+        let rect = self.rect(src)?;
+        let [_, _, width, height] = rect;
+        let [w, h] = [width, height].map(|v| (v.round() as u32).max(1));
         let dims = if matches!(self.rotation, Rotation::Cw90 | Rotation::Cw270) {
             [h, w]
         } else {
@@ -50,7 +140,7 @@ impl Geometry {
         };
         let opts = [
             self.rotation as u32 as f32,
-            u32::from(self.flip_x) as f32,
+            (u32::from(self.flip_x) | (u32::from(self.flip_y) << 1)) as f32,
             if self.deinterlace == Deinterlace::Bob {
                 self.field as u32 as f32
             } else {
@@ -58,12 +148,13 @@ impl Geometry {
             },
             0.,
         ];
-        Ok((dims, bytemuck::cast([[x, y, w, h], opts.map(f32::to_bits)])))
+        Ok((dims, bytemuck::cast([rect, opts])))
     }
 }
 #[derive(Clone, Copy, Debug, Default)]
 pub struct Effects<'a> {
     pub geometry: Geometry,
+    pub controls: ColorControls,
     pub grain: Option<crate::grain::Grain<'a>>,
     pub dovi: Option<&'a crate::dovi::Metadata>,
     pub detect_peak: bool,
@@ -163,7 +254,7 @@ impl Plan {
         }
         self.upload(a, prev)?;
         self.upload(b, next)?;
-        self.needs_neighbors = false;
+        self.needs_neighbors = [false; 2];
         Ok(())
     }
 }

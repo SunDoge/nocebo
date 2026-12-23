@@ -72,6 +72,12 @@ pub fn import_yuv(ten_bit: bool) -> String {
         .replace("BITS", bits)
         .replace("CONVERT", convert)
 }
+pub fn import_p010() -> String {
+    include_str!("import_yuv.wgsl")
+        .replace("SCALAR", "f32")
+        .replace("BITS", "16u")
+        .replace("CONVERT", "u32(round(v*65535.0))")
+}
 pub const COMPOSITE: &str = include_str!("composite.wgsl");
 pub const PYRAMID: &str = include_str!("pyramid.wgsl");
 pub const MOTION: &str = include_str!("motion.wgsl");
@@ -97,6 +103,7 @@ fn validate_modules() {
         &decode_yuv(false),
         &import_yuv(true),
         &import_yuv(false),
+        &import_p010(),
     ] {
         let module = naga::front::wgsl::parse_str(shader)
             .unwrap_or_else(|e| panic!("{}", e.emit_to_string(shader)));

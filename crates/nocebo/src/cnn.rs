@@ -28,7 +28,7 @@ impl Upscaler {
         layers: &[Layer],
         kernels: &[String],
     ) -> Result<Self, Error> {
-        Self::build(device, input, layers, kernels, None).await
+        Self::build(device, input, layers, kernels, None, None).await
     }
     /// Retain independent input and result textures for pipelined display.
     pub async fn streaming(
@@ -47,7 +47,25 @@ impl Upscaler {
         kernels: &[String],
         lookahead: usize,
     ) -> Result<Self, Error> {
-        Self::build(device, input, layers, kernels, Some(lookahead)).await
+        Self::build(device, input, layers, kernels, Some(lookahead), None).await
+    }
+    /// Compile with the same pipeline cache as the rest of the renderer.
+    pub async fn for_renderer(
+        gpu: &crate::Renderer,
+        input: &wgpu::Texture,
+        layers: &[Layer],
+        kernels: &[String],
+        lookahead: Option<usize>,
+    ) -> Result<Self, Error> {
+        Self::build(
+            gpu.device(),
+            input,
+            layers,
+            kernels,
+            lookahead,
+            gpu.pipeline_cache(),
+        )
+        .await
     }
     async fn build(
         device: &wgpu::Device,
@@ -55,6 +73,7 @@ impl Upscaler {
         layers: &[Layer],
         kernels: &[String],
         lookahead: Option<usize>,
+        cache: Option<&wgpu::PipelineCache>,
     ) -> Result<Self, Error> {
         let size = [input.width(), input.height()];
         if input.format() != T::Rgba8Unorm
@@ -135,7 +154,7 @@ impl Upscaler {
                 layout: None,
                 entry_point: Some("main"),
                 compilation_options: Default::default(),
-                cache: None,
+                cache,
             });
             if let Some(source) = scope.pop().await {
                 return Err(Error::Shader { source });
